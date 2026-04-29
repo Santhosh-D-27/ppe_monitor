@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""
+PPE Monitor - Main Entry Point
+Orchestrates all system components and manages threads
+"""
+import cv2
+import time
+import numpy as np
+import threading
+import sys
+import signal
+
+from src.config import get_config
+from src.database import PPEDatabase
+from src.detector import PPEDetector
+from src.tracker import PersonTracker
+from src.alerts import AlertSystem
+from src.sensors import SensorSystem
+from src.web import init_web, get_stream_state, run_flask, app
+from src.utils import get_state_color, get_state_label, get_escalation_label
+
+# Load configuration
+config = get_config()
+
+# Initialize components
+db = PPEDatabase()
+detector = PPEDetector()
+tracker = PersonTracker(db)
+alerts = AlertSystem(db)
+sensors = SensorSystem(db)
+
+# Initialize web app
+init_web(db, sensors)
+stream_state = get_stream_state()
+
+# Shared state for threads
+raw_frame = None
+raw_lock = threading.Lock()
+
+# Global control
+running = True
+
+def signal_handler(sig, frame):
+    """Handle Ctrl+C gracefully"""
+    global running
+    print("\nShutting down PPE Monitor...")
+    running = False
+    
+    # Cleanup
+    try:
+        sensors.cleanup()
+        alerts.cleanup()
+    except:
+        pass
+    
+    # Give threads time to stop
+    time.sleep(1)
+    sys.exit(0)
+signal.signal(signal.SIGINT, signal_handler)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CAMERA CAPTURE THREAD
+# ─────────────────────────────────────────────────────────────────────────────
+def capture_thread():
+    """Capture frames from camera at 30fps"""
+    global raw_frame
+    
+    print("Starting camera capture...")
+    cap = cv2.VideoCapture(config.CAMERA_ID, cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, config.CAMERA_BUFFER)
+    
+    if not cap.isOpened():
+        print("ERROR: Cannot open camera")
+        return
+    
+    print(f"Camera opened: {config.CAMERA_WIDTH}x{config.CAMERA_HEIGHT}")
+    
+    while running:
+        ok, frame = cap.read()
+        if ok:
+            with raw_lock:
+                raw_frame = frame
+        else:
+            print("WARNING: Failed to read frame")
+            time.sleep(0.1)
+    
+    cap.release()
+    print("Camera capture stopped")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ANNOTATION HELPER
+# ─────────────────────────────────────────────────────────────────────────────
+def annotate_frame(frame, boxes, confs, cids, persons, fps):
+    """
+    Draw all annotations on frame
+    Returns: annotated frame
+    """
+    # Resize for stream
+    annotated = cv2.resize(frame, (480, 360))
+    sx = 480 / config.CAMERA_WIDTH
+    sy = 360 / config.CAMERA_HEIGHT
+    
+    # Draw detection boxes
+    for box, conf, cid in zip(boxes, confs, cids):
+        x1, y1, x2, y2 = int(box[0]*sx), int(box[1]*sy), int(box[2]*sx), int(box[3]*sy)
+        cn = config.CLASS_NAMES[cid]
+        clr = config.CLASS_COLORS.get(cn, (200, 200, 200))
+        
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), clr, 2)
+        cv2.putText(annotated, f"{cn} {conf:.2f}", (x1, max(8, y1-4)),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.4, clr, 1)
+    
+    # Draw per-person violations
+    for p in persons:
+        if p.get('state') not in ['WARNING', 'CRITICAL']:
+            continue
+        
+        px1, py1, px2, py2 = p['box']
+        px1, py1, px2, py2 = int(px1*sx), int(py1*sy), int(px2*sx), int(py2*sy)
+        
+        # Draw violation box
+        cv2.rectangle(annotated, (px1, py1), (px2, py2), (0, 0, 255), 2)
+        
+        # Draw missing PPE labels
+        ly = max(12, py1 - 10)
+        for ppe in p['missing']:
+            duration = p.get('duration', 0)
+            label = get_escalation_label(duration)
+            cv2.putText(annotated, f"NO {ppe} {label} ({int(duration)}s)",
+                       (px1, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 255), 1)
+            ly -= 14
+    
+    # Determine overall system state
+    has_critical = any(p.get('state') == 'CRITICAL' for p in persons)
+    has_warning = any(p.get('state') == 'WARNING' for p in persons)
+    
+    if has_critical:
+        overall_state = "CRITICAL"
+        overall_color = (0, 0, 255)
+        overall_label = "DANGER"
+    elif has_warning:
+        overall_state = "WARNING"
+        overall_color = (0, 200, 255)
+        overall_label = "WARNING"
+    else:
+        overall_state = "COMPLIANT"
+        overall_color = (0, 200, 0)
+        overall_label = "SAFE"
+    
+    # Calculate max ARS across all persons
+    max_ars = max([p.get('person_ars', 0) for p in persons], default=0)
+    
+    # Draw HUD
+    missing_all = [ppe for p in persons for ppe in p.get('missing', [])]
+    hh = 75 + max(0, len(set(missing_all))) * 20
+    cv2.rectangle(annotated, (0, 0), (320, hh), (20, 20, 20), -1)
+    
+    cv2.putText(annotated, f"Status: {overall_label}", (5, 22),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.6, overall_color, 2)
+    cv2.putText(annotated, f"Max ARS: {max_ars:.1f}", (5, 44),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.5, overall_color, 1)
+    
+    miss_text = ', '.join(set(missing_all)) if missing_all else 'None'
+    cv2.putText(annotated, f"Missing: {miss_text}", (5, 64),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.45, 
+               (0, 80, 255) if missing_all else (0, 200, 0), 1)
+    
+    cv2.putText(annotated, f"FPS: {fps}", (400, 20),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
+    
+    # Add sensor data if available
+    if config.ENABLE_SENSORS:
+        sensor_data = sensors.get_current_readings()
+        if sensor_data['temperature']:
+            cv2.putText(annotated, f"Temp: {sensor_data['temperature']:.1f}C", (5, hh+20),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+    
+    return annotated
+
+# ─────────────────────────────────────────────────────────────────────────────
+# INFERENCE THREAD
+# ─────────────────────────────────────────────────────────────────────────────
+
+def save_snapshot(frame, person_idx, state):
+    """
+    Save snapshot to disk
+    Returns: filepath
+    """
+    import os
+    from datetime import datetime
+    
+    # Ensure snapshots directory exists
+    os.makedirs(config.SNAPSHOT_PATH, exist_ok=True)
+    
+    # Generate filename
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    filename = f"snapshot_{timestamp}_p{person_idx}_{state}.jpg"
+    filepath = os.path.join(config.SNAPSHOT_PATH, filename)
+    
+    # Save image
+    cv2.imwrite(filepath, frame)
+    
+    if config.DEBUG_MODE:
+        print(f"Snapshot saved: {filename}")
+    
+    return filepath
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────────────────────────────────────
+def main():
+    """Main entry point"""
+    print("=" * 60)
+    print("PPE Safety Monitor")
+    print("=" * 60)
+    print(f"Model: {config.MODEL_PATH}")
+    print(f"Database: {config.DB_PATH}")
+    print(f"Sensors: {'ENABLED' if config.ENABLE_SENSORS else 'DISABLED'}")
+    print(f"Stream: http://{config.HOST}:{config.PORT}")
+    print("=" * 60)
+    
+    # Start sensor polling (if enabled)
+    if config.ENABLE_SENSORS:
+        sensors.start()
+    
+    # Start threads
+    threading.Thread(target=capture_thread, daemon=True).start()
+    time.sleep(2)  # Let camera initialize
+    
+    threading.Thread(target=inference_thread, daemon=True).start()
+    time.sleep(1)
+    
+    threading.Thread(target=run_flask, daemon=True).start()
+    
+    print("\nSystem ready!")
+    print(f"Live stream: http://{config.HOST}:{config.PORT}")
+    print(f"Dashboard: http://{config.HOST}:{config.PORT}/dashboard")
+    print("Press Ctrl+C to stop\n")
+    
+    # Keep main thread alive
+    try:
+        while running:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nShutdown requested...")
+    
+    # Cleanup
+    sensors.cleanup()
+    alerts.cleanup()
+    print("PPE Monitor stopped")
+
+if __name__ == "__main__":
+    main()

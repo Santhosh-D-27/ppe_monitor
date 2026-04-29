@@ -1,0 +1,8 @@
+opencv-python==4.10.0.84
+onnxruntime==1.24.2
+numpy==1.24.3
+Flask==3.0.0
+reportlab==4.0.7
+psutil==5.9.6
+RPi.GPIO==0.7.1
+Adafruit-DHT==1.4.0
